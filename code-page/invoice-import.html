@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<!--
+  Byrdson Financial Reconciliation System — Invoice Import
+  ==========================================================
+  A Quickbase CODE PAGE (Settings ▸ Pages ▸ New page). Staff upload vendor/
+  subcontractor invoice PDFs; a Vercel API route (app/api/extract-invoice)
+  calls Gemini to extract Vendor/Invoice#/Date/Due Date/Amount, then this page
+  shows an EDITABLE preview (extraction can be wrong — always let staff correct
+  before saving) and writes the record + file attachment to Quickbase.
+
+  Security: embeds NO permanent Quickbase token. Calls the QB REST API with a
+  TEMPORARY token minted from the signed-in staff member's own session, so it
+  only works for authenticated QB users. The only secret here is PORTAL_SEND_KEY,
+  a shared value (not a QB credential) that gates the Vercel extraction endpoint;
+  it must match PORTAL_SEND_KEY in that Vercel deployment's env vars.
+
+  SETUP: fill in every value in the CONFIG block below after running
+  `npm run setup-fields` + `npm run introspect` and deploying the Vercel app.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Invoice Import — Byrdson Financial Reconciliation</title>
+<style>
+  :root { --navy:#00183D; --navy2:#0F2E63; --red:#ED2C20; --bg:#eef2f5; --line:#e3e8ee; --muted:#6b7280; --green:#2e9e6b; --amber:#b7791f; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:#1f2a37; font-family:-apple-system,"Segoe UI",Roboto,Arial,sans-serif; }
+  .wrap { max-width:960px; margin:0 auto; padding:22px 16px 60px; }
+  .head { background:linear-gradient(100deg,var(--navy) 0%,#062253 60%,#0a2e6b 100%); color:#fff; border-radius:14px; padding:18px 22px; box-shadow:0 2px 10px rgba(0,0,0,.18); }
+  .head h1 { margin:0; font-size:18px; font-weight:700; }
+  .head p { margin:4px 0 0; opacity:.85; font-size:12px; }
+  .setup { background:#fff8ec; border:1px solid #f3d9a6; color:#8a5a12; border-radius:12px; padding:12px 14px; font-size:13px; margin:16px 0; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:14px; padding:18px; margin-top:16px; box-shadow:0 1px 3px rgba(16,24,40,.07); }
+  .dropzone { border:2px dashed var(--line); border-radius:12px; padding:28px; text-align:center; color:var(--muted); cursor:pointer; }
+  .dropzone.drag { border-color:var(--navy); background:#f5f8ff; }
+  input[type=file] { display:none; }
+  button { background:var(--navy); color:#fff; border:0; border-radius:9px; padding:9px 14px; font-size:13px; font-weight:600; cursor:pointer; }
+  button.ghost { background:#eef2f7; color:var(--navy); }
+  button.sm { padding:6px 10px; font-size:12px; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  .inv-card { border:1px solid var(--line); border-radius:12px; padding:14px 16px; margin-top:12px; }
+  .inv-head { display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:10px; }
+  .inv-name { font-weight:700; }
+  .badge { font-size:11px; padding:2px 8px; border-radius:99px; font-weight:600; }
+  .badge.high { background:#eaf7f0; color:var(--green); }
+  .badge.low { background:#fdf3e3; color:var(--amber); }
+  .badge.dup { background:#fdeeea; color:#b4532f; }
+  .badge.saved { background:#e7eefc; color:var(--navy); }
+  .grid { display:grid; grid-template-columns:1fr 1fr 1fr; gap:10px 14px; }
+  .field label { display:block; font-size:11px; font-weight:600; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; margin-bottom:4px; }
+  .field input { width:100%; padding:8px 10px; border:1px solid var(--line); border-radius:8px; font-size:13px; }
+  .inv-actions { display:flex; justify-content:flex-end; gap:8px; margin-top:12px; }
+  .status-line { font-size:12px; color:var(--muted); margin-top:8px; }
+  .err { color:#b42318; font-size:13px; margin-top:6px; }
+  @media (max-width:640px){ .grid { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <h1>Invoice Import</h1>
+    <p>Upload vendor invoice PDFs — fields are auto-extracted, review and save.</p>
+  </div>
+
+  <div id="setupWarn" class="setup" style="display:none"></div>
+
+  <div class="card">
+    <div id="dropzone" class="dropzone">
+      Drag &amp; drop invoice PDFs here, or click to choose files
+      <input id="fileInput" type="file" accept="application/pdf" multiple />
+    </div>
+    <div id="uploadStatus" class="status-line"></div>
+  </div>
+
+  <div id="invoices"></div>
+  <div id="err" class="err"></div>
+</div>
+
+<script>
+/* ============================ CONFIG — EDIT ME ============================ */
+const REALM        = "byrdsonservices.quickbase.com";
+const PORTAL_BASE  = "";   // your deployed Vercel URL, e.g. https://byrdson-fin-recon.vercel.app
+const SEND_KEY     = "";   // must equal Vercel env PORTAL_SEND_KEY
+
+const TABLE = {
+  vendors: "bv72h8c5b",
+  importBatches: "bv72h8dfm",
+  vendorInvoices: "bv72h8enh",
+  exceptions: "bv72h8ff4",
+};
+
+const FID = {
+  vendor: {
+    recordId: 3, name: 8, taxId: 9, defaultTerms: 11, active: 10,
+  },
+  importBatch: {
+    recordId: 3, batchType: 15, sourceFilename: 10, uploadedDate: 12, docCount: 13, status: 16,
+  },
+  vendorInvoice: {
+    recordId: 3, importBatch: 6, vendor: 7, invoiceNumber: 13, invoiceDate: 14, dueDate: 15,
+    amount: 16, extractedVendorNameRaw: 17, sourcePdf: 18, extractionConfidence: 19, paymentStatus: 20,
+  },
+  exception: {
+    recordId: 3, exceptionType: 13, vendorInvoice: 7, detectedDate: 8, description: 9, status: 14,
+  },
+};
+/* ========================================================================= */
+
+const API = "https://api.quickbase.com/v1";
+const tempTokens = {};
+const $ = (id) => document.getElementById(id);
+
+function realm() { return REALM || location.hostname; }
+
+async function getTempToken(dbid) {
+  if (tempTokens[dbid]) return tempTokens[dbid];
+  const res = await fetch(`${API}/auth/temporary/${dbid}`, {
+    method: "GET", credentials: "include", headers: { "QB-Realm-Hostname": realm() },
+  });
+  if (!res.ok) throw new Error("Could not authenticate with Quickbase (" + res.status + ")");
+  tempTokens[dbid] = (await res.json()).temporaryAuthorization;
+  return tempTokens[dbid];
+}
+async function qb(dbid, path, method, body) {
+  const token = await getTempToken(dbid);
+  const res = await fetch(API + path, {
+    method, credentials: "include",
+    headers: { "QB-Realm-Hostname": realm(), "Authorization": "QB-TEMP-TOKEN " + token, "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) throw new Error("Quickbase error " + res.status + ": " + (await res.text()));
+  return res.json();
+}
+
+function showErr(m) { $("err").textContent = m || ""; }
+function escapeHtml(s) { return String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",").pop());
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+
+// One ImportBatches record per page session, created lazily on first successful save.
+let currentBatchId = null;
+async function ensureBatch() {
+  if (currentBatchId) return currentBatchId;
+  const data = {
+    [FID.importBatch.batchType]: { value: "Vendor Invoice PDF" },
+    [FID.importBatch.status]: { value: "Processing" },
+    [FID.importBatch.docCount]: { value: 0 },
+  };
+  const res = await qb(TABLE.importBatches, "/records", "POST", { to: TABLE.importBatches, data: [data], fieldsToReturn: [3] });
+  currentBatchId = res.metadata.createdRecordIds[0];
+  return currentBatchId;
+}
+async function bumpBatchCount() {
+  if (!currentBatchId) return;
+  try {
+    const q = await qb(TABLE.importBatches, "/records/query", "POST", {
+      from: TABLE.importBatches, select: [FID.importBatch.docCount], where: `{3.EX.'${currentBatchId}'}`,
+    });
+    const cur = Number(q.data?.[0]?.[FID.importBatch.docCount]?.value || 0);
+    await qb(TABLE.importBatches, "/records", "POST", {
+      to: TABLE.importBatches, data: [{ "3": { value: currentBatchId }, [FID.importBatch.docCount]: { value: cur + 1 } }],
+    });
+  } catch (e) { /* non-fatal */ }
+}
+
+// Find an existing vendor by exact name, or create one.
+async function resolveVendor(nameRaw) {
+  const name = (nameRaw || "").trim();
+  if (!name) return null;
+  const safe = name.replace(/['"{}\\]/g, "");
+  const q = await qb(TABLE.vendors, "/records/query", "POST", {
+    from: TABLE.vendors, select: [3, FID.vendor.name], where: `{${FID.vendor.name}.EX.'${safe}'}`,
+  });
+  if (q.data && q.data.length) return q.data[0]["3"].value;
+  const res = await qb(TABLE.vendors, "/records", "POST", {
+    to: TABLE.vendors,
+    data: [{ [FID.vendor.name]: { value: name }, [FID.vendor.active]: { value: true } }],
+    fieldsToReturn: [3],
+  });
+  return res.metadata.createdRecordIds[0];
+}
+
+// Duplicate check: same vendor + same invoice number already on file.
+async function findDuplicateInvoice(vendorId, invoiceNumber) {
+  if (!vendorId || !invoiceNumber) return null;
+  const safe = String(invoiceNumber).replace(/['"{}\\]/g, "");
+  const q = await qb(TABLE.vendorInvoices, "/records/query", "POST", {
+    from: TABLE.vendorInvoices,
+    select: [3],
+    where: `{${FID.vendorInvoice.vendor}.EX.'${vendorId}'}AND{${FID.vendorInvoice.invoiceNumber}.EX.'${safe}'}`,
+  });
+  return q.data && q.data.length ? q.data[0]["3"].value : null;
+}
+
+async function createExceptionRecord(type, vendorInvoiceId, description) {
+  if (!TABLE.exceptions) return;
+  await qb(TABLE.exceptions, "/records", "POST", {
+    to: TABLE.exceptions,
+    data: [{
+      [FID.exception.exceptionType]: { value: type },
+      [FID.exception.vendorInvoice]: { value: vendorInvoiceId },
+      [FID.exception.detectedDate]: { value: new Date().toISOString().slice(0, 10) },
+      [FID.exception.description]: { value: description },
+      [FID.exception.status]: { value: "Open" },
+    }],
+  });
+}
+
+// ---- Per-invoice card state ----
+let cardSeq = 0;
+const cards = {}; // id -> { file, base64, extracted, cardEl }
+
+function renderCard(id) {
+  const c = cards[id];
+  const ex = c.extracted;
+  const badge = c.saved
+    ? '<span class="badge saved">Saved</span>'
+    : ex.confidence === "Low"
+      ? '<span class="badge low">Needs review</span>'
+      : '<span class="badge high">High confidence</span>';
+  return `
+    <div class="inv-card" id="card_${id}">
+      <div class="inv-head">
+        <div class="inv-name">${escapeHtml(c.file.name)}</div>
+        ${badge}
+      </div>
+      <div class="grid">
+        <div class="field"><label>Vendor Name</label><input id="f_vendor_${id}" value="${escapeHtml(ex.vendorName || "")}" /></div>
+        <div class="field"><label>Invoice #</label><input id="f_invnum_${id}" value="${escapeHtml(ex.invoiceNumber || "")}" /></div>
+        <div class="field"><label>Invoice Date</label><input id="f_invdate_${id}" type="date" value="${escapeHtml(ex.invoiceDate || "")}" /></div>
+        <div class="field"><label>Due Date</label><input id="f_duedate_${id}" type="date" value="${escapeHtml(ex.dueDate || "")}" /></div>
+        <div class="field"><label>Amount</label><input id="f_amount_${id}" type="number" step="0.01" value="${ex.amount ?? ""}" /></div>
+      </div>
+      <div class="inv-actions">
+        <span id="status_${id}" class="status-line"></span>
+        <button class="ghost sm" onclick="discardCard(${id})" ${c.saved ? "disabled" : ""}>Discard</button>
+        <button class="sm" onclick="saveCard(${id})" ${c.saved ? "disabled" : ""}>Save to Quickbase</button>
+      </div>
+    </div>`;
+}
+
+function renderAllCards() {
+  $("invoices").innerHTML = Object.keys(cards).reverse().map((id) => renderCard(id)).join("");
+}
+
+window.discardCard = (id) => { delete cards[id]; renderAllCards(); };
+
+window.saveCard = async (id) => {
+  showErr("");
+  const c = cards[id];
+  const statusEl = $(`status_${id}`);
+  const vendorName = $(`f_vendor_${id}`).value.trim();
+  const invoiceNumber = $(`f_invnum_${id}`).value.trim();
+  const invoiceDate = $(`f_invdate_${id}`).value;
+  const dueDate = $(`f_duedate_${id}`).value;
+  const amount = parseFloat($(`f_amount_${id}`).value);
+
+  if (!vendorName) return showErr("Vendor Name is required before saving.");
+  if (!Number.isFinite(amount)) return showErr("Amount must be a number.");
+
+  try {
+    statusEl.textContent = "Saving…";
+    const batchId = await ensureBatch();
+    const vendorId = await resolveVendor(vendorName);
+    const dupId = await findDuplicateInvoice(vendorId, invoiceNumber);
+
+    const data = {
+      [FID.vendorInvoice.importBatch]: { value: batchId },
+      [FID.vendorInvoice.vendor]: { value: vendorId },
+      [FID.vendorInvoice.invoiceNumber]: { value: invoiceNumber },
+      [FID.vendorInvoice.invoiceDate]: { value: invoiceDate || null },
+      [FID.vendorInvoice.dueDate]: { value: dueDate || null },
+      [FID.vendorInvoice.amount]: { value: amount },
+      [FID.vendorInvoice.extractedVendorNameRaw]: { value: c.extracted.vendorName || "" },
+      [FID.vendorInvoice.sourcePdf]: { value: { fileName: c.file.name, data: c.base64 } },
+      [FID.vendorInvoice.extractionConfidence]: { value: dupId ? "Manual" : c.extracted.confidence },
+      [FID.vendorInvoice.paymentStatus]: { value: "Unpaid" },
+    };
+    const res = await qb(TABLE.vendorInvoices, "/records", "POST", { to: TABLE.vendorInvoices, data: [data], fieldsToReturn: [3] });
+    const newId = res.metadata.createdRecordIds[0];
+
+    if (dupId) {
+      await createExceptionRecord(
+        "Duplicate Invoice",
+        newId,
+        `Invoice #${invoiceNumber} for this vendor already exists as record #${dupId}.`
+      );
+    }
+
+    await bumpBatchCount();
+    c.saved = true;
+    statusEl.textContent = dupId ? "Saved — flagged as duplicate" : "Saved";
+    renderAllCards();
+  } catch (e) {
+    statusEl.textContent = "";
+    showErr(String(e.message || e));
+  }
+};
+
+async function extractInvoice(file) {
+  const base64 = await fileToBase64(file);
+  const res = await fetch(`${PORTAL_BASE.replace(/\/$/, "")}/api/extract-invoice`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-portal-key": SEND_KEY },
+    body: JSON.stringify({ pdfBase64: base64, filename: file.name }),
+  });
+  const json = await res.json();
+  if (!res.ok) throw new Error(json.error || `Extraction failed (${res.status})`);
+  return { base64, extracted: json.extracted };
+}
+
+async function handleFiles(fileList) {
+  showErr("");
+  if (!PORTAL_BASE) return showErr("PORTAL_BASE is not set — add your Vercel URL in the CONFIG block, then reload.");
+  if (!SEND_KEY) return showErr("SEND_KEY is not set — add the shared secret in the CONFIG block, then reload.");
+  const files = Array.from(fileList).filter((f) => f.type === "application/pdf");
+  if (!files.length) return showErr("Please choose PDF files.");
+
+  $("uploadStatus").textContent = `Extracting ${files.length} file(s)…`;
+  for (const file of files) {
+    try {
+      const { base64, extracted } = await extractInvoice(file);
+      const id = ++cardSeq;
+      cards[id] = { file, base64, extracted, saved: false };
+      renderAllCards();
+    } catch (e) {
+      showErr(`${file.name}: ${e.message || e}`);
+    }
+  }
+  $("uploadStatus").textContent = "";
+}
+
+const dz = $("dropzone");
+dz.onclick = () => $("fileInput").click();
+$("fileInput").onchange = (e) => handleFiles(e.target.files);
+["dragenter", "dragover"].forEach((evt) => dz.addEventListener(evt, (e) => { e.preventDefault(); dz.classList.add("drag"); }));
+["dragleave", "drop"].forEach((evt) => dz.addEventListener(evt, (e) => { e.preventDefault(); dz.classList.remove("drag"); }));
+dz.addEventListener("drop", (e) => { if (e.dataTransfer.files.length) handleFiles(e.dataTransfer.files); });
+
+// config check
+(function () {
+  const missingTables = Object.entries(TABLE).filter(([, v]) => !v).map(([k]) => k);
+  const missingFids = [];
+  for (const [group, fids] of Object.entries(FID)) {
+    for (const [k, v] of Object.entries(fids)) if (!v && k !== "recordId") missingFids.push(`${group}.${k}`);
+  }
+  const notes = [];
+  if (missingTables.length) notes.push("Missing table ids: " + missingTables.join(", "));
+  if (missingFids.length) notes.push("Missing field ids (run introspect after setup-fields): " + missingFids.join(", "));
+  if (!PORTAL_BASE) notes.push("PORTAL_BASE is not set.");
+  if (!SEND_KEY) notes.push("SEND_KEY is not set.");
+  if (notes.length) { $("setupWarn").style.display = "block"; $("setupWarn").innerHTML = notes.join("<br>"); }
+})();
+</script>
+</body>
+</html>

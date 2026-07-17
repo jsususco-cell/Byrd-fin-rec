@@ -1,0 +1,391 @@
+<!DOCTYPE html>
+<!--
+  Byrdson Financial Reconciliation System — Run Matching & Exceptions Review
+  ============================================================================
+  A Quickbase CODE PAGE (Settings ▸ Pages ▸ New page). Two things live here:
+
+  1. "Run Matching" — applies the 5 matching rules (see lib/matching.ts for the
+     canonical spec) over current Unmatched bank transactions / Unpaid invoices:
+       - exact-amount auto-match within a date window
+       - amount-mismatch flag (vendor recognized, amount doesn't line up)
+       - stale unmatched bank item (aged past N days)
+       - unpaid invoice past its due date
+     (Duplicate-invoice detection runs at save time in invoice-import.html, not here.)
+
+  2. Exceptions review — lists open Exceptions grouped by type with inline
+     Confirm Match / Mark Resolved / Ignore actions.
+
+  Security: embeds NO permanent Quickbase token — uses a TEMPORARY token minted
+  from the signed-in staff member's own session (same shim as the other Code Pages).
+
+  SETUP: fill in every value in the CONFIG block below after running
+  `npm run setup-fields` + `npm run introspect`.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Exceptions Review — Byrdson Financial Reconciliation</title>
+<style>
+  :root { --navy:#00183D; --bg:#eef2f5; --line:#e3e8ee; --muted:#6b7280; --green:#2e9e6b; --red:#b42318; --amber:#b7791f; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:#1f2a37; font-family:-apple-system,"Segoe UI",Roboto,Arial,sans-serif; }
+  .wrap { max-width:1080px; margin:0 auto; padding:22px 16px 60px; }
+  .head { background:linear-gradient(100deg,var(--navy) 0%,#062253 60%,#0a2e6b 100%); color:#fff; border-radius:14px; padding:18px 22px; box-shadow:0 2px 10px rgba(0,0,0,.18); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; }
+  .head h1 { margin:0; font-size:18px; font-weight:700; }
+  .head p { margin:4px 0 0; opacity:.85; font-size:12px; }
+  .setup { background:#fff8ec; border:1px solid #f3d9a6; color:#8a5a12; border-radius:12px; padding:12px 14px; font-size:13px; margin:16px 0; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:14px; padding:18px; margin-top:16px; box-shadow:0 1px 3px rgba(16,24,40,.07); }
+  button { background:var(--navy); color:#fff; border:0; border-radius:9px; padding:9px 14px; font-size:13px; font-weight:600; cursor:pointer; }
+  button.ghost { background:#eef2f7; color:var(--navy); }
+  button.sm { padding:6px 10px; font-size:12px; }
+  button.danger { background:#fdeeea; color:var(--red); }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  .run-status { font-size:12px; color:var(--muted); margin-top:8px; }
+  h3.group { font-size:13px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); margin:22px 0 8px; }
+  .exc-row { border:1px solid var(--line); border-radius:12px; padding:12px 14px; margin-bottom:10px; display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap; }
+  .exc-desc { font-size:13px; }
+  .exc-meta { font-size:11px; color:var(--muted); margin-top:3px; }
+  .exc-actions { display:flex; gap:6px; flex-wrap:wrap; }
+  .empty { color:var(--muted); font-size:13px; padding:10px 0; }
+  .err { color:var(--red); font-size:13px; margin-top:6px; }
+  .note-box { display:flex; gap:6px; margin-top:8px; }
+  .note-box input { flex:1; padding:7px 9px; border:1px solid var(--line); border-radius:8px; font-size:12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <div>
+      <h1>Exceptions Review</h1>
+      <p>Run matching, then resolve whatever didn't line up automatically.</p>
+    </div>
+    <button id="runBtn">Run Matching</button>
+  </div>
+
+  <div id="setupWarn" class="setup" style="display:none"></div>
+  <div id="runStatus" class="run-status"></div>
+  <div id="err" class="err"></div>
+
+  <div class="card">
+    <div id="groups">Loading…</div>
+  </div>
+</div>
+
+<script>
+/* ============================ CONFIG — EDIT ME ============================ */
+const REALM = "byrdsonservices.quickbase.com";
+
+const TABLE = {
+  vendors: "bv72h8c5b",
+  bankTransactions: "bv72h8d9h",
+  vendorInvoices: "bv72h8enh",
+  reconMatches: "bv72h8e2y",
+  exceptions: "bv72h8ff4",
+};
+
+const FID = {
+  vendor: { recordId: 3, name: 8 },
+  bankTxn: { recordId: 3, transactionDate: 12, description: 14, amount: 15, matchStatus: 19, relatedMatch: 7 },
+  vendorInvoice: { recordId: 3, vendor: 7, invoiceDate: 14, dueDate: 15, amount: 16, paymentStatus: 20, relatedMatch: 8 },
+  match: { recordId: 3, matchType: 16, bankTransaction: 10, vendorInvoice: 11, matchMethod: 17, amountDifference: 13, matchedDate: 14, status: 18 },
+  exception: {
+    recordId: 3, exceptionType: 13, bankTransaction: 6, vendorInvoice: 7, detectedDate: 8,
+    description: 9, status: 14, resolutionNotes: 10, resolvedDate: 12,
+  },
+};
+
+const DATE_WINDOW_DAYS = 10;   // rule 1: bank date vs invoice date
+const DUE_GRACE_DAYS = 5;      // rule 1: bank date vs due date + grace
+const AMOUNT_TOLERANCE = 0.01; // rule 2
+const STALE_DAYS = 5;          // rule 3 (approximated using transaction date, since
+                                // "uploaded date" isn't queried here — good enough for v1)
+/* ========================================================================= */
+
+const API = "https://api.quickbase.com/v1";
+const tempTokens = {};
+const $ = (id) => document.getElementById(id);
+const today = new Date().toISOString().slice(0, 10);
+
+function realm() { return REALM || location.hostname; }
+async function getTempToken(dbid) {
+  if (tempTokens[dbid]) return tempTokens[dbid];
+  const res = await fetch(`${API}/auth/temporary/${dbid}`, {
+    method: "GET", credentials: "include", headers: { "QB-Realm-Hostname": realm() },
+  });
+  if (!res.ok) throw new Error("Could not authenticate with Quickbase (" + res.status + ")");
+  tempTokens[dbid] = (await res.json()).temporaryAuthorization;
+  return tempTokens[dbid];
+}
+async function qb(dbid, path, method, body) {
+  const token = await getTempToken(dbid);
+  const res = await fetch(API + path, {
+    method, credentials: "include",
+    headers: { "QB-Realm-Hostname": realm(), "Authorization": "QB-TEMP-TOKEN " + token, "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) throw new Error("Quickbase error " + res.status + ": " + (await res.text()));
+  return res.json();
+}
+function fv(rec, fid) { return rec[String(fid)] ? rec[String(fid)].value : undefined; }
+function showErr(m) { $("err").textContent = m || ""; }
+function escapeHtml(s) { return String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+const daysBetween = (a, b) => Math.abs(new Date(a).getTime() - new Date(b).getTime()) / 86400000;
+function descriptionMentionsVendor(description, vendorName) {
+  if (!vendorName) return false;
+  const d = (description || "").toLowerCase();
+  return vendorName.toLowerCase().split(/\s+/).filter((t) => t.length > 2).some((t) => d.includes(t));
+}
+
+async function createException(type, bankId, invoiceId, description) {
+  await qb(TABLE.exceptions, "/records", "POST", {
+    to: TABLE.exceptions,
+    data: [{
+      [FID.exception.exceptionType]: { value: type },
+      [FID.exception.bankTransaction]: { value: bankId || null },
+      [FID.exception.vendorInvoice]: { value: invoiceId || null },
+      [FID.exception.detectedDate]: { value: today },
+      [FID.exception.description]: { value: description },
+      [FID.exception.status]: { value: "Open" },
+    }],
+  });
+}
+
+// Avoid re-flagging: only create an exception if an open one for this bank/invoice
+// pair + type doesn't already exist.
+async function hasOpenException(type, bankId, invoiceId) {
+  const parts = [`{${FID.exception.exceptionType}.EX.'${type}'}`, `{${FID.exception.status}.EX.'Open'}`];
+  if (bankId) parts.push(`{${FID.exception.bankTransaction}.EX.'${bankId}'}`);
+  if (invoiceId) parts.push(`{${FID.exception.vendorInvoice}.EX.'${invoiceId}'}`);
+  const q = await qb(TABLE.exceptions, "/records/query", "POST", { from: TABLE.exceptions, select: [3], where: parts.join("AND") });
+  return q.data && q.data.length > 0;
+}
+
+window.runMatching = async () => {
+  showErr("");
+  const statusEl = $("runStatus");
+  $("runBtn").disabled = true;
+  try {
+    statusEl.textContent = "Loading unmatched/unpaid records…";
+    const [bankRes, invRes, vendorRes] = await Promise.all([
+      qb(TABLE.bankTransactions, "/records/query", "POST", {
+        from: TABLE.bankTransactions,
+        select: [3, FID.bankTxn.transactionDate, FID.bankTxn.description, FID.bankTxn.amount],
+        where: `{${FID.bankTxn.matchStatus}.EX.'Unmatched'}`,
+      }),
+      qb(TABLE.vendorInvoices, "/records/query", "POST", {
+        from: TABLE.vendorInvoices,
+        select: [3, FID.vendorInvoice.vendor, FID.vendorInvoice.invoiceDate, FID.vendorInvoice.dueDate, FID.vendorInvoice.amount],
+        where: `{${FID.vendorInvoice.paymentStatus}.EX.'Unpaid'}`,
+      }),
+      qb(TABLE.vendors, "/records/query", "POST", { from: TABLE.vendors, select: [3, FID.vendor.name] }),
+    ]);
+
+    const vendorNames = {};
+    for (const r of vendorRes.data) vendorNames[fv(r, 3)] = fv(r, FID.vendor.name) || "";
+
+    const bankTxns = bankRes.data.map((r) => ({
+      id: fv(r, 3), date: fv(r, FID.bankTxn.transactionDate), description: fv(r, FID.bankTxn.description) || "",
+      amount: Number(fv(r, FID.bankTxn.amount)),
+    }));
+    const invoices = invRes.data.map((r) => ({
+      id: fv(r, 3), vendorId: fv(r, FID.vendorInvoice.vendor),
+      vendorName: vendorNames[fv(r, FID.vendorInvoice.vendor)] || "",
+      invoiceDate: fv(r, FID.vendorInvoice.invoiceDate), dueDate: fv(r, FID.vendorInvoice.dueDate),
+      amount: Number(fv(r, FID.vendorInvoice.amount)),
+    }));
+
+    let autoMatched = 0, mismatches = 0, staleFlagged = 0, pastDueFlagged = 0;
+    const matchedBankIds = new Set();
+    const matchedInvoiceIds = new Set();
+
+    // Rule 1: exact-amount auto-match within a date window.
+    statusEl.textContent = "Matching exact amounts…";
+    for (const bank of bankTxns) {
+      if (bank.amount >= 0) continue;
+      const bankAbs = Math.abs(bank.amount);
+      const candidates = invoices.filter((inv) => {
+        if (matchedInvoiceIds.has(inv.id) || inv.amount !== bankAbs) return false;
+        const withinInvoiceWindow = daysBetween(bank.date, inv.invoiceDate) <= DATE_WINDOW_DAYS;
+        const withinDueWindow = inv.dueDate
+          ? new Date(bank.date).getTime() <= new Date(inv.dueDate).getTime() + DUE_GRACE_DAYS * 86400000
+          : false;
+        return withinInvoiceWindow || withinDueWindow;
+      });
+      if (candidates.length === 1) {
+        const inv = candidates[0];
+        await qb(TABLE.reconMatches, "/records", "POST", {
+          to: TABLE.reconMatches,
+          data: [{
+            [FID.match.matchType]: { value: "Bank-to-Vendor-Invoice" },
+            [FID.match.bankTransaction]: { value: bank.id },
+            [FID.match.vendorInvoice]: { value: inv.id },
+            [FID.match.matchMethod]: { value: "Auto" },
+            [FID.match.amountDifference]: { value: 0 },
+            [FID.match.matchedDate]: { value: today },
+            [FID.match.status]: { value: "Confirmed" },
+          }],
+        });
+        await qb(TABLE.bankTransactions, "/records", "POST", { to: TABLE.bankTransactions, data: [{ "3": { value: bank.id }, [FID.bankTxn.matchStatus]: { value: "Matched" } }] });
+        await qb(TABLE.vendorInvoices, "/records", "POST", { to: TABLE.vendorInvoices, data: [{ "3": { value: inv.id }, [FID.vendorInvoice.paymentStatus]: { value: "Matched" } }] });
+        matchedBankIds.add(bank.id);
+        matchedInvoiceIds.add(inv.id);
+        autoMatched++;
+      }
+    }
+
+    // Rule 2: amount mismatch (vendor recognized in description, amount doesn't match).
+    statusEl.textContent = "Checking for amount mismatches…";
+    for (const bank of bankTxns) {
+      if (matchedBankIds.has(bank.id) || bank.amount >= 0) continue;
+      const bankAbs = Math.abs(bank.amount);
+      for (const inv of invoices) {
+        if (matchedInvoiceIds.has(inv.id)) continue;
+        const diff = bankAbs - inv.amount;
+        if (Math.abs(diff) <= AMOUNT_TOLERANCE) continue;
+        if (descriptionMentionsVendor(bank.description, inv.vendorName)) {
+          if (!(await hasOpenException("Amount Mismatch", bank.id, inv.id))) {
+            await createException("Amount Mismatch", bank.id, inv.id,
+              `Bank ${bank.amount.toFixed(2)} vs Invoice ${inv.amount.toFixed(2)} (diff ${diff.toFixed(2)}) for ${inv.vendorName}.`);
+            mismatches++;
+          }
+        }
+      }
+    }
+
+    // Rule 3: stale unmatched bank items (approximated via transaction date).
+    statusEl.textContent = "Flagging stale unmatched items…";
+    for (const bank of bankTxns) {
+      if (matchedBankIds.has(bank.id)) continue;
+      if (daysBetween(today, bank.date) >= STALE_DAYS) {
+        if (!(await hasOpenException("Unmatched Bank Item", bank.id, null))) {
+          await createException("Unmatched Bank Item", bank.id, null,
+            `Bank transaction on ${bank.date} (${bank.description || "no description"}) is still unmatched after ${STALE_DAYS}+ days.`);
+          staleFlagged++;
+        }
+      }
+    }
+
+    // Rule 5: unpaid invoices past due.
+    statusEl.textContent = "Checking past-due invoices…";
+    for (const inv of invoices) {
+      if (matchedInvoiceIds.has(inv.id) || !inv.dueDate) continue;
+      if (new Date(inv.dueDate).getTime() < new Date(today).getTime()) {
+        if (!(await hasOpenException("Unmatched Invoice Past Due", null, inv.id))) {
+          await createException("Unmatched Invoice Past Due", null, inv.id,
+            `Invoice for ${inv.vendorName || "vendor"} was due ${inv.dueDate} and is still unpaid.`);
+          pastDueFlagged++;
+        }
+      }
+    }
+
+    statusEl.textContent = `Done — ${autoMatched} auto-matched, ${mismatches} amount mismatches, ${staleFlagged} stale bank items, ${pastDueFlagged} past-due invoices flagged.`;
+    await loadExceptions();
+  } catch (e) {
+    statusEl.textContent = "";
+    showErr(String(e.message || e));
+  } finally {
+    $("runBtn").disabled = false;
+  }
+};
+$("runBtn").onclick = () => window.runMatching();
+
+// ---- Exceptions list ----
+const GROUP_ORDER = ["Amount Mismatch", "Duplicate Invoice", "Unmatched Bank Item", "Unmatched Invoice Past Due"];
+
+async function loadExceptions() {
+  const el = $("groups");
+  el.textContent = "Loading…";
+  try {
+    const res = await qb(TABLE.exceptions, "/records/query", "POST", {
+      from: TABLE.exceptions,
+      select: [3, FID.exception.exceptionType, FID.exception.bankTransaction, FID.exception.vendorInvoice, FID.exception.detectedDate, FID.exception.description, FID.exception.status],
+      where: `{${FID.exception.status}.EX.'Open'}`,
+      sortBy: [{ fieldId: FID.exception.detectedDate, order: "DESC" }],
+    });
+    const rows = res.data || [];
+    const byType = {};
+    for (const r of rows) {
+      const type = fv(r, FID.exception.exceptionType) || "Other";
+      (byType[type] = byType[type] || []).push(r);
+    }
+    const types = [...new Set([...GROUP_ORDER, ...Object.keys(byType)])].filter((t) => byType[t]);
+    if (!types.length) { el.innerHTML = '<div class="empty">No open exceptions. 🎉</div>'; return; }
+
+    el.innerHTML = types.map((type) => {
+      const items = byType[type];
+      const rowsHtml = items.map((r) => {
+        const id = fv(r, 3);
+        const desc = fv(r, FID.exception.description) || "";
+        const detected = fv(r, FID.exception.detectedDate) || "";
+        return `
+          <div class="exc-row" id="exc_${id}">
+            <div>
+              <div class="exc-desc">${escapeHtml(desc)}</div>
+              <div class="exc-meta">Detected ${escapeHtml(detected)} · #${id}</div>
+              <div class="note-box" id="notebox_${id}" style="display:none">
+                <input id="note_${id}" placeholder="Resolution notes (required)" />
+                <button class="sm" onclick="confirmResolve(${id})">Confirm</button>
+                <button class="ghost sm" onclick="hideNoteBox(${id})">Cancel</button>
+              </div>
+            </div>
+            <div class="exc-actions">
+              <button class="ghost sm" onclick="showNoteBox(${id})">Mark Resolved</button>
+              <button class="danger sm" onclick="ignoreException(${id})">Ignore</button>
+            </div>
+          </div>`;
+      }).join("");
+      return `<h3 class="group">${escapeHtml(type)} (${items.length})</h3>${rowsHtml}`;
+    }).join("");
+  } catch (e) {
+    el.innerHTML = "";
+    showErr(String(e.message || e));
+  }
+}
+
+window.showNoteBox = (id) => { $(`notebox_${id}`).style.display = "flex"; };
+window.hideNoteBox = (id) => { $(`notebox_${id}`).style.display = "none"; };
+
+window.confirmResolve = async (id) => {
+  const notes = $(`note_${id}`).value.trim();
+  if (!notes) return showErr("Resolution notes are required.");
+  try {
+    await qb(TABLE.exceptions, "/records", "POST", {
+      to: TABLE.exceptions,
+      data: [{
+        "3": { value: id },
+        [FID.exception.status]: { value: "Resolved" },
+        [FID.exception.resolutionNotes]: { value: notes },
+        [FID.exception.resolvedDate]: { value: today },
+      }],
+    });
+    await loadExceptions();
+  } catch (e) { showErr(String(e.message || e)); }
+};
+
+window.ignoreException = async (id) => {
+  try {
+    await qb(TABLE.exceptions, "/records", "POST", {
+      to: TABLE.exceptions,
+      data: [{ "3": { value: id }, [FID.exception.status]: { value: "Ignored" } }],
+    });
+    await loadExceptions();
+  } catch (e) { showErr(String(e.message || e)); }
+};
+
+// config check
+(function () {
+  const missingTables = Object.entries(TABLE).filter(([, v]) => !v).map(([k]) => k);
+  const missingFids = [];
+  for (const [group, fids] of Object.entries(FID)) {
+    for (const [k, v] of Object.entries(fids)) if (!v && k !== "recordId") missingFids.push(`${group}.${k}`);
+  }
+  const notes = [];
+  if (missingTables.length) notes.push("Missing table ids: " + missingTables.join(", "));
+  if (missingFids.length) notes.push("Missing field ids (run introspect after setup-fields): " + missingFids.join(", "));
+  if (notes.length) { $("setupWarn").style.display = "block"; $("setupWarn").innerHTML = notes.join("<br>"); $("runBtn").disabled = true; }
+  else { loadExceptions(); }
+})();
+</script>
+</body>
+</html>
