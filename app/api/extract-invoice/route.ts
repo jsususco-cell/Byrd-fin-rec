@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { GoogleGenerativeAI } from "@google/generative-ai";
+import { log, logError } from "@/lib/log";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -129,9 +130,27 @@ export async function POST(req: Request) {
       extracted.confidence = "Low";
     }
 
+    // Low confidence means a person has to check it. Logging the outcome is what
+    // makes "how often does the extractor need help" answerable later.
+    await log({
+      event: "invoice.extracted",
+      component: "extract-invoice",
+      status: extracted.confidence === "Low" ? "partial" : "success",
+      level: extracted.confidence === "Low" ? "WARN" : "INFO",
+      message: `${filename}: ${extracted.confidence} confidence`,
+      entity: { type: "invoice", id: extracted.invoiceNumber ?? filename },
+      details: {
+        filename,
+        confidence: extracted.confidence,
+        vendorName: extracted.vendorName,
+        hasAmount: extracted.amount !== null,
+      },
+    });
+
     return NextResponse.json({ ok: true, filename, extracted }, { headers });
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : String(e);
+    await logError(e, { event: "invoice.extract.failed", component: "extract-invoice" });
     return NextResponse.json({ error: msg }, { status: 502, headers });
   }
 }

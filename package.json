@@ -2,7 +2,7 @@
   "name": "byrdson-fin-recon",
   "version": "1.0.0",
   "private": true,
-  "description": "Byrdson Financial Reconciliation System — bank + vendor/AP reconciliation, backed by Quickbase.",
+  "description": "Byrdson Financial Reconciliation System \u2014 bank + vendor/AP reconciliation, backed by Quickbase.",
   "scripts": {
     "dev": "next dev",
     "build": "next build",
@@ -10,7 +10,8 @@
     "introspect": "node --env-file=.env.local scripts/introspect.mjs",
     "setup-fields": "node --env-file=.env.local scripts/setup-fields.mjs",
     "seed-fixtures": "node --env-file=.env.local scripts/seed-fixtures.mjs",
-    "run-matching": "node --env-file=.env.local scripts/run-matching.mjs"
+    "run-matching": "node --env-file=.env.local scripts/run-matching.mjs",
+    "log:verify": "node scripts/verify-log.mts"
   },
   "dependencies": {
     "@google/generative-ai": "^0.21.0",
